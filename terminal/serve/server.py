@@ -185,6 +185,16 @@ from serve.server_parts.core import (  # noqa: F401  (moved unchanged, file spli
     tool_retry_note,
     top_logprobs,
 )
+from serve.server_parts.decisions import (  # noqa: F401
+    BranchMemo,
+    DecisionCoTBudget,
+    DecisionHTTPError,
+    decode_content_encoding,
+    handle_decide,
+    handle_decisions,
+    handle_stats,
+    handle_systemone,
+)
 from serve.server_parts.end_tokens import (  # noqa: F401  (moved unchanged, file split)
     end_token_ids,
 )
@@ -1556,10 +1566,12 @@ class StrataEngine:
         return f" pen_from={orig_len - 1}"
 
     @staticmethod
-    def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, ling32: bool = False, split: bool = False, nemochonk: bool = False) -> str:
+    def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, ling32: bool = False, split: bool = False, nemochonk: bool = False, nemochonk_caps: dict | None = None) -> str:
         if nemochonk:
             # NemoChonk-Nano-95B-A7B (serve/nemochonk_kind.py): the GEN keys it takes are temperature, top_p, top_k, min_p and seed (+ image=<path> per picture); the model's own sampling
-            # is temperature 1.0, top_p 1.0, min_p 0.005 (the card's contract, applied by model_card_sampling), penalties are refused before this (nemochonk_kind.refuse)
+            # is temperature 1.0, top_p 1.0, min_p 0.005 (the card's contract, applied by model_card_sampling), penalties are refused before this (nemochonk_kind.refuse).
+            # When the engine advertises logprobs=1 / pin=1 / ckpt_key=1 in INFO (ncx_serve.inc), also forward those keys.
+            caps = nemochonk_caps or {}
             keys = ""
             t = sampling.get("temperature")
             if isinstance(t, (int, float)) and float(t) > 0.0:
@@ -1581,6 +1593,21 @@ class StrataEngine:
                 keys += " predict=" + ",".join(str(t) for t in predict)
             for p in sampling.get("strata_hy4_images") or []:                  # the pictures of the request: files the engine reads, one key each, in prompt order
                 keys += " image=" + nemochonk_kind.encode_path(p)
+            if str(caps.get("ckpt_key")) == "1" and sampling.get("strata_checkpoint") is False:
+                keys += " ckpt=0"
+            if str(caps.get("pin")) == "1":
+                prefix = sampling.get("strata_prefix")
+                if isinstance(prefix, dict):
+                    pn = prefix.get("tokens")
+                    if isinstance(pn, int) and not isinstance(pn, bool) and pn > 0:
+                        keys += f" pin={pn}"
+            if str(caps.get("logprobs")) == "1":
+                k = top_logprobs(sampling)
+                if k is not None:
+                    keys += f" logprobs={k}"
+                    ids = allowed_ids(sampling)
+                    if ids:
+                        keys += " allowed=" + ",".join(str(i) for i in ids)
             return keys
         if ling32:
             # Ling-3.2-Air (serve/ling32_kind.py): the GEN keys it takes are temperature, top_p, top_k and seed; anything else is `ERR unsupported key` (a request that asks for min_p
@@ -2342,6 +2369,7 @@ class StrataEngine:
                                    inkling=getattr(self, "inkling_engine", False),
                                    ling32=getattr(self, "ling32_engine", False),
                                    nemochonk=getattr(self, "nemochonk_engine", False),
+                                   nemochonk_caps=getattr(self, "info", None),
                                    split=getattr(self, "split_engine", False))   # (the hold's key goes on per leg: leg_keys below)
         # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
         # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
@@ -2962,8 +2990,8 @@ class StrataEngine:
         self.lp_lines = LPLines(cancel)
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), split=getattr(self, 'split_engine', False))} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), split=getattr(self, 'split_engine', False))}"
+        skeys = self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), nemochonk_caps=getattr(self, 'info', None), split=getattr(self, 'split_engine', False))
+        head = f"GENI {int(max_new)}{skeys} {embeddings}" if embeddings else f"GEN {int(max_new)}{skeys}"
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -4725,6 +4753,21 @@ class Service:
         # automatically route non-thinking requests (enable_thinking=false) to stock single-pass (loop_passes=1)
         # unless the request explicitly sets loop_passes.
         self.loop_direct_t1 = False
+        # Decision endpoints (/v1/systemone, /v1/decisions, /v1/decide, /v1/stats): sliding-window CoT cap & LRU branch memo.
+        try:
+            _cot_share = float(os.environ.get("STRATA_DECISION_MAX_COT_SHARE", "0.2"))
+        except ValueError:
+            _cot_share = 0.2
+        try:
+            _cot_win = int(os.environ.get("STRATA_DECISION_COT_WINDOW", "1000"))
+        except ValueError:
+            _cot_win = 1000
+        try:
+            _memo_sz = int(os.environ.get("STRATA_DECISION_MEMO_SIZE", "8192"))
+        except ValueError:
+            _memo_sz = 8192
+        self.decision_budget = DecisionCoTBudget(max_cot_share=_cot_share, cot_window=_cot_win)
+        self.decision_memo = BranchMemo(max_entries=_memo_sz)
         self.conv_log = ConvCacheLog()                  # #596: the parked conversations, from the engine's log
         self.config_path = None                         # #564: the run config the web page's Settings view edits
         self.config_lock = threading.Lock()
@@ -6543,6 +6586,117 @@ class Service:
                   f"{el:.0f} s", flush=True)
         return now
 
+    def readout_raw(self, ids: list[int], allowed: list[int], sampling: dict, cancel, embeddings=None) -> tuple[int, dict[int, float], dict]:
+        """Exact single-pass FP64 candidate logprob readout without LogprobEntries renormalization.
+
+        Runs `GEN 1`/`GENI 1` (0 decode steps past prefill) and parses the raw `LP <chosen_lp> <id:lp ...>`
+        line directly so `label_mass` and `argmax_is_label` preserve full-vocabulary probabilities.
+        """
+        par = bool(getattr(self.engine, "batch", 0))
+        deadline = time.monotonic() + self.queue_timeout_s if self.queue_timeout_s is not None else None
+        turn = contextlib.ExitStack()
+        if not par:
+            while True:
+                if cancel.is_set():
+                    raise QueueCancelled("the client disconnected while waiting for the engine")
+                left = deadline - time.monotonic() if deadline is not None else QUEUE_BEAT_S
+                if left <= 0:
+                    raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                if self.fifo.acquire(timeout=min(QUEUE_BEAT_S, left)):
+                    turn.callback(self.fifo.release)
+                    break
+        with turn:
+            if not par:
+                self.ensure_loaded()
+            elif not self.loaded():
+                with self._inference_fifo(deadline, cancel):
+                    self.ensure_loaded()
+            if hasattr(cancel, "_strata_lp_lines"):
+                delattr(cancel, "_strata_lp_lines")
+            gen = self.engine.generate(ids, 1, sampling, cancel, embeddings=embeddings) if embeddings \
+                else self.engine.generate(ids, 1, sampling, cancel)
+            argmax_tok = -1
+            raw_lps: dict[int, float] = {}
+            try:
+                for t in gen:
+                    if t is None:
+                        continue
+                    if argmax_tok < 0:
+                        argmax_tok = int(t)
+                        own_lp = getattr(cancel, "_strata_lp_lines", None)
+                        lp_q = own_lp if own_lp is not None else getattr(self.engine, "lp_lines", None)
+                        if lp_q is not None:
+                            while lp_q:
+                                lp_t, lp_line = lp_q.popleft()
+                                f = str(lp_line).strip().split()
+                                if len(f) >= 2 and f[0] == "LP":
+                                    try:
+                                        v0 = float(f[1])
+                                        if math.isfinite(v0):
+                                            raw_lps[int(lp_t)] = v0
+                                        for item in f[2:]:
+                                            sid, sep, sval = item.partition(":")
+                                            if sep:
+                                                v = float(sval)
+                                                if math.isfinite(v):
+                                                    raw_lps[int(sid)] = v
+                                    except ValueError:
+                                        pass
+            finally:
+                gen.close()
+            if not raw_lps and argmax_tok >= 0 and isinstance(self.engine, MockEngine):
+                raw_lps[argmax_tok] = -0.05
+            last_meta = dict(getattr(self.engine, "last", None) or {})
+            return argmax_tok, raw_lps, last_meta
+
+    def generate_until_markers(self, ids: list[int], max_new: int, sampling: dict, cancel, *, markers: tuple[str, ...], embeddings=None) -> tuple[list[int], bool, str]:
+        """Generate up to `max_new` tokens, stopping immediately once any close-think marker completes."""
+        par = bool(getattr(self.engine, "batch", 0))
+        deadline = time.monotonic() + self.queue_timeout_s if self.queue_timeout_s is not None else None
+        turn = contextlib.ExitStack()
+        if not par:
+            while True:
+                if cancel.is_set():
+                    raise QueueCancelled("the client disconnected while waiting for the engine")
+                left = deadline - time.monotonic() if deadline is not None else QUEUE_BEAT_S
+                if left <= 0:
+                    raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                if self.fifo.acquire(timeout=min(QUEUE_BEAT_S, left)):
+                    turn.callback(self.fifo.release)
+                    break
+        with turn:
+            if not par:
+                self.ensure_loaded()
+            elif not self.loaded():
+                with self._inference_fifo(deadline, cancel):
+                    self.ensure_loaded()
+            gen = self.engine.generate(ids, max_new, sampling, cancel, embeddings=embeddings) if embeddings \
+                else self.engine.generate(ids, max_new, sampling, cancel)
+            detok = Detokenizer(self.tok)
+            out_ids: list[int] = []
+            text_parts: list[str] = []
+            closed = False
+            try:
+                for t in gen:
+                    if t is None:
+                        continue
+                    ti = int(t)
+                    if ti in self.stop_ids:
+                        break
+                    out_ids.append(ti)
+                    delta = detok.push(ti)
+                    if delta:
+                        text_parts.append(delta)
+                        joined = "".join(text_parts)
+                        if any(m in joined for m in markers):
+                            closed = True
+                            break
+                    if len(out_ids) >= max_new:
+                        break
+            finally:
+                gen.close()
+            return out_ids, closed, "".join(text_parts)
+
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
             declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
         """The request's events (see _run); with "prevent_sleep" in the config, the PC stays awake while it runs or waits."""
@@ -7862,18 +8016,26 @@ def make_handler(svc: Service):
             self.body_read = True
             limit = body_limit()
             if self._chunked():
-                return self._read_chunked(limit)
-            try:
-                length = int(self.headers.get("Content-Length", 0))
-            except ValueError:
-                raise BadBody(400, "invalid Content-Length") from None
-            if length < 0:
-                raise BadBody(400, "invalid Content-Length")
-            if length > limit:
-                self.close_connection = True               # the body is not read: the connection ends with the answer
-                raise BadBody(413, f"the request body is larger than {limit >> 20} MiB "
-                                   "(STRATA_MAX_BODY_MIB raises the limit)")
-            return self.rfile.read(length)
+                raw = self._read_chunked(limit)
+            else:
+                try:
+                    length = int(self.headers.get("Content-Length", 0))
+                except ValueError:
+                    raise BadBody(400, "invalid Content-Length") from None
+                if length < 0:
+                    raise BadBody(400, "invalid Content-Length")
+                if length > limit:
+                    self.close_connection = True               # the body is not read: the connection ends with the answer
+                    raise BadBody(413, f"the request body is larger than {limit >> 20} MiB "
+                                       "(STRATA_MAX_BODY_MIB raises the limit)")
+                raw = self.rfile.read(length)
+            ce = self.headers.get("Content-Encoding")
+            if ce:
+                try:
+                    return decode_content_encoding(raw, ce, limit)
+                except DecisionHTTPError as e:
+                    raise BadBody(e.status, e.message) from None
+            return raw
 
         def _drain_body(self):
             """An answer sent before the body was read (a 401, a 403, /load, a method with no handler) must not close
@@ -8496,6 +8658,9 @@ def make_handler(svc: Service):
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, svc.v1_status())
+            elif path == "/v1/stats":
+                if self._authorized():
+                    self._json(200, handle_stats(svc))
             else:
                 self._json(404, {"error": {"message": "not found"}})
 
@@ -8551,7 +8716,8 @@ def make_handler(svc: Service):
                 return
             reserved = False
             try:
-                if path in ("/completion", "/v1/chat/completions", "/v1/messages", "/v1/responses"):
+                if path in ("/completion", "/v1/chat/completions", "/v1/messages", "/v1/responses",
+                            "/v1/systemone", "/v1/decisions", "/v1/decide"):
                     reserved = svc.reserve_inference()
                     if reserved is None:
                         error = {"type": "server_error", "code": "server_draining",
@@ -8616,7 +8782,8 @@ def make_handler(svc: Service):
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
-                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses",
+                            "/v1/systemone", "/v1/decisions", "/v1/decide"):
                     check_model = getattr(svc, "check_model", None)
                     if callable(check_model):
                         model_err = check_model(req)
@@ -8625,7 +8792,8 @@ def make_handler(svc: Service):
                                                                  code="model_not_found")
                                        if path == "/v1/responses" else {"error": model_err})
                             return
-                if path in ("/completion", "/v1/chat/completions", "/v1/messages", "/v1/responses"):
+                if path in ("/completion", "/v1/chat/completions", "/v1/messages", "/v1/responses",
+                            "/v1/systemone", "/v1/decisions", "/v1/decide"):
                     self.record = svc.begin_request(path, req)
                 if path == "/v1/responses":
                     self._responses(req)
@@ -8648,8 +8816,17 @@ def make_handler(svc: Service):
                     self._count_tokens(req)
                 elif path == "/v1/images/generations":
                     self._images(req)
+                elif path == "/v1/systemone":
+                    self._decision_post(handle_systemone, req)
+                elif path == "/v1/decisions":
+                    self._decision_post(handle_decisions, req)
+                elif path == "/v1/decide":
+                    self._decision_post(handle_decide, req)
                 else:
                     self._json(404, {"error": {"message": "not found"}})
+            except DecisionHTTPError as e:
+                print(f"[strata] {e.status} decision error: {e.message}", flush=True)
+                self._json(e.status, e.to_body())
             except EngineNonFinite as e:                    # #879, twice: not the request's fault
                 print(f"[strata] 503: {e}", flush=True)
                 self._json(503, responses_error_body(str(e), "server_error") if path == "/v1/responses"
@@ -9011,6 +9188,13 @@ def make_handler(svc: Service):
                              "tokens_predicted": len(tokens), "tokens_evaluated": len(ids),
                              "truncated": False, "stop_type": "limit" if last["finish"] == "length" else "eos",
                              "timings": timings})
+
+        def _decision_post(self, handler_fn, req):
+            svc.load()
+            cancel = threading.Event()
+            self._watch_client(cancel)
+            out = handler_fn(svc, req, cancel, no_local_images_fn=self._no_local_images)
+            self._json(200, out)
 
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
@@ -10161,6 +10345,15 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="looped adapter (opt-in): automatically run non-thinking requests (enable_thinking=false) with "
                          "stock single-pass (loop_passes=1) unless the request explicitly sets loop_passes "
                          "(also \"loop_direct_t1\": true in the config)")
+    ap.add_argument("--decision-max-cot-share", type=float, default=None, metavar="SHARE",
+                    help="sliding-window cap on CoT escalations for /v1/systemone, /v1/decisions and /v1/decide "
+                         "(0..1, <0 disables; default 0.2 or STRATA_DECISION_MAX_COT_SHARE)")
+    ap.add_argument("--decision-cot-window", type=int, default=None, metavar="N",
+                    help="sliding window size (decisions) for --decision-max-cot-share "
+                         "(0 = cumulative; default 1000 or STRATA_DECISION_COT_WINDOW)")
+    ap.add_argument("--decision-memo-size", type=int, default=None, metavar="N",
+                    help="LRU branch memo cache size for decision readouts "
+                         "(0 disables; default 8192 or STRATA_DECISION_MEMO_SIZE)")
     launch_args = list(sys.argv[1:] if argv is None else argv)
     a = ap.parse_args(launch_args)
     if a.engine == "strata" and (_rt := rttime_limit_note()):   # #3238: say it before the first unexplained -9
@@ -10449,6 +10642,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.offline = a.offline
     svc.max_queue = max_queue
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
+    if a.decision_max_cot_share is not None or a.decision_cot_window is not None:
+        svc.decision_budget = DecisionCoTBudget(
+            max_cot_share=svc.decision_budget.max_cot_share if a.decision_max_cot_share is None else a.decision_max_cot_share,
+            cot_window=svc.decision_budget.cot_window if a.decision_cot_window is None else a.decision_cot_window,
+        )
+    if a.decision_memo_size is not None:
+        svc.decision_memo = BranchMemo(max_entries=a.decision_memo_size)
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
         svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "ling32" if svc.ling32 else "nemochonk" if svc.nemochonk else "hy4-flash" if svc.model_arch == "hy4-flash"

@@ -481,6 +481,7 @@ The server listens on `http://127.0.0.1:8080` (`--port` in setup, or edit the ru
 | OpenAI Chat Completions (stream and non-stream, tools) | `POST /v1/chat/completions` |
 | Anthropic Messages (stream and non-stream, tools) | `POST /v1/messages` |
 | OpenAI Responses (stream and non-stream, tools; stateless, [below](#the-responses-api-and-codex-cli)) | `POST /v1/responses` |
+| Typed decisions (System One, OpenAI Decisions, AnyJev; [DECISIONS.md](DECISIONS.md)) | `POST /v1/systemone`, `POST /v1/decisions`, `POST /v1/decide`, `GET /v1/stats` |
 | Model list and health | `GET /v1/models`, `GET /v1/models/{id}`, `GET /models`, `GET /health` |
 | Model properties | `GET /props` (also accepts `?model=<loaded-model-id>`) |
 | What the model is doing now | `GET /status`, `GET /slots` (busy or idle, with `n_prompt_tokens`; one entry per slot with `--batch`) |

@@ -32,6 +32,8 @@ KNOWN = {"--serve": 0, "--info": 0, "--bench": 0, "--version": 0, "--model": 1, 
 EOS_ID = 2
 #: NEMOCHONK_MOCK_PREDICT=1: the mock is the nc/fastmtp engine: it takes `predict=<ids>` and prints the longer DONE (see the docstring).  Without it unknown keys are ignored, as the PR engine ignores them.
 PREDICT = os.environ.get("NEMOCHONK_MOCK_PREDICT") == "1"
+#: NEMOCHONK_MOCK_LOGPROBS=1: advertise ncx's logprobs=1 pin=1 ckpt_key=1 in INFO and emit deterministic FP64 LP lines when logprobs=K is requested.
+LOGPROBS = os.environ.get("NEMOCHONK_MOCK_LOGPROBS") == "1"
 VOCAB = 262144
 BLOCKS = 44
 
@@ -85,7 +87,8 @@ def main(argv=None) -> int:
         data = json.loads(open(opts["--script"], encoding="utf-8").read())
         scripts = data if data and isinstance(data[0], list) else [data]
     record = open(opts["--record"], "a", encoding="utf-8") if "--record" in opts else None
-    say(f"INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus={gpus} blocks={BLOCKS} vocab={VOCAB} chunk={chunk} vram_experts=6468/14336 mtp={mtp}")
+    lp_caps = " logprobs=1 pin=1 ckpt_key=1" if LOGPROBS else ""
+    say(f"INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus={gpus} blocks={BLOCKS} vocab={VOCAB} chunk={chunk} vram_experts=6468/14336 mtp={mtp}{lp_caps}")
     say(f"READY {ctx} stop")
     stop = threading.Event()
     lines: list[str] = []
@@ -132,6 +135,7 @@ def main(argv=None) -> int:
             continue
         max_new = max(0, max_new)
         prefill_only, csv, predict, temp = False, "", None, 0.0
+        req_logprobs, req_allowed, req_pin, req_ckpt = -1, [], 0, True
         for tok in parts[1:]:
             k, eq, v = tok.partition("=")
             if eq:
@@ -144,6 +148,20 @@ def main(argv=None) -> int:
                         pass
                 elif k == "predict" and PREDICT and v:
                     predict = [int(x) for x in v.split(",") if x.isdigit()]
+                elif k == "logprobs" and LOGPROBS:
+                    try:
+                        req_logprobs = int(v)
+                    except ValueError:
+                        pass
+                elif k == "allowed" and LOGPROBS and v:
+                    req_allowed = [int(x) for x in v.split(",") if x.isdigit()]
+                elif k == "pin" and LOGPROBS:
+                    try:
+                        req_pin = max(0, int(v))
+                    except ValueError:
+                        pass
+                elif k == "ckpt" and LOGPROBS:
+                    req_ckpt = v not in ("0", "")
             else:
                 csv = tok
         try:
@@ -161,8 +179,12 @@ def main(argv=None) -> int:
         common = 0
         while common < min(len(ids), len(previous)) and ids[common] == previous[common]:
             common += 1
-        reused = common if common >= 16 else 0
-        previous = ids
+        if LOGPROBS and req_pin > 0 and common >= req_pin:
+            reused = req_pin
+        else:
+            reused = common if common >= 16 else 0
+        if not LOGPROBS or req_ckpt or req_pin > 0:
+            previous = ids[:req_pin] if (LOGPROBS and req_pin > 0 and not req_ckpt) else ids
         if reused:
             say(f"RESUME {reused}")
         script = scripts[min(n_req, len(scripts) - 1)] if scripts else [ord("o"), ord("k"), EOS_ID]
@@ -191,6 +213,13 @@ def main(argv=None) -> int:
                 finish = "stopped"
                 break
             say(f"T {tok}")
+            if LOGPROBS and req_logprobs >= 0:
+                if req_allowed:
+                    # Deterministic full-vocab logprobs: chosen tok gets -0.10, remaining allowed share the rest.
+                    alts = [f"{aid}:{-2.5 - 0.1 * j:.6f}" for j, aid in enumerate(req_allowed) if aid != tok]
+                    say("LP -0.100000" + (" " + " ".join(alts) if alts else ""))
+                else:
+                    say("LP -0.100000")
             made += 1
             if tok == EOS_ID:
                 finish = "stop"

@@ -374,7 +374,8 @@ def refuse(engine, req: dict) -> None:
     if getattr(engine, "nemochonk_engine", False) is not True:
         return
     from serve.server_parts.core import top_logprobs
-    if top_logprobs(req) is not None:
+    info = getattr(engine, "info", None) or {}
+    if top_logprobs(req) is not None and str(info.get("logprobs")) != "1":
         raise ValueError(REFUSED["logprobs"])
     if not isinstance(req, dict):
         return

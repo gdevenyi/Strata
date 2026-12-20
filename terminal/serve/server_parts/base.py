@@ -228,7 +228,13 @@ KEEPALIVE_S = 10.0          # a held-back tool argument leaves the stream quiet:
 
 # Anthropic clients add /v1/messages to their base URL themselves. A base URL that already ends in /v1 (copied from an OpenAI-style
 # setup) makes them post /v1/v1/messages; these two paths mean the same as the real ones. Nothing else is aliased.
-V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_tokens": "/v1/messages/count_tokens"}
+V1_V1_ALIASES = {
+    "/v1/v1/messages": "/v1/messages",
+    "/v1/v1/messages/count_tokens": "/v1/messages/count_tokens",
+    "/v1/v1/systemone": "/v1/systemone",
+    "/v1/v1/decisions": "/v1/decisions",
+    "/v1/v1/decide": "/v1/decide",
+}
 
 
 CTX_SLACK = 8               # `strata --serve` rejects prompt + max_new + 8 > context: keep the same margin here

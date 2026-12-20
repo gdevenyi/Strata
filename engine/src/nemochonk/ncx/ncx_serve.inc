@@ -17,8 +17,25 @@
 // logits). Every checkpoint is also validated against the tokens that currently occupy the live KV, because a later request that
 // diverged overwrote the KV beyond its common prefix.
 
+struct NcxImgKey {
+    int start = 0;
+    uint64_t hash = 0;
+    bool operator==(const NcxImgKey& o) const { return start == o.start && hash == o.hash; }
+};
+
+struct NcxEncImg {
+    uint64_t file_hash = 0;
+    size_t file_bytes = 0;
+    int gh = 0;
+    int gw = 0;
+    uint64_t emb_hash = 0;
+    uint64_t used = 0;
+    std::vector<uint16_t> emb;
+};
+
 struct NcxCkpt {
     std::vector<int> toks;      // tokens covered by the state (size == pos)
+    std::vector<NcxImgKey> imgs; // image embeddings covered by [0, toks.size())
     std::vector<uint8_t> blob;  // per GDP layer: q_conv, k_conv, v_conv, ssm
     uint64_t used = 0;
     bool pinned = false;
@@ -27,6 +44,39 @@ struct NcxCkpt {
     bool mtp_ok = false;
     std::vector<uint16_t> hprev;
 };
+
+static uint64_t ncx_fnv1a(const void* data, size_t bytes) {
+    uint64_t h = 14695981039346656037ull;
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < bytes; ++i) h = (h ^ (uint64_t)p[i]) * 1099511628211ull;
+    return h;
+}
+
+static bool ncx_hash_file(const std::string& path, uint64_t& out_hash, size_t& out_bytes) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    uint64_t h = 14695981039346656037ull;
+    size_t total = 0;
+    uint8_t buf[65536];
+    for (;;) {
+        const size_t n = std::fread(buf, 1, sizeof(buf), f);
+        if (n == 0) break;
+        total += n;
+        for (size_t i = 0; i < n; ++i) h = (h ^ (uint64_t)buf[i]) * 1099511628211ull;
+    }
+    const bool err = std::ferror(f) != 0;
+    std::fclose(f);
+    if (err || total == 0) return false;
+    out_hash = h;
+    out_bytes = total;
+    return true;
+}
+
+static std::vector<NcxImgKey> ncx_imgs_below(const std::vector<NcxImgKey>& imgs, int lim) {
+    std::vector<NcxImgKey> out;
+    for (const auto& k : imgs) if (k.start < lim) out.push_back(k);
+    return out;
+}
 
 // Exact FP64 log_softmax LP line matching engine/src/program/generate.cpp:print_lp_line().
 static void ncx_print_lp_line(const std::vector<float>& row, int token, int k, const std::vector<int>& allowed) {
@@ -178,23 +228,29 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     std::fflush(stdout);
 
     std::vector<NcxCkpt> cks;
+    std::vector<NcxEncImg> enc_imgs;  // bounded LRU (max 8) content-addressed vision embedding cache
     std::vector<int> live;  // tokens whose KV occupies positions [0, live.size())
+    std::vector<NcxImgKey> live_imgs;
     uint64_t clock = 0;
     e.reset();
     std::vector<float> row(VOCAB);
     auto prune = [&]() {
         for (size_t i = 0; i < cks.size();) {
-            if (ncx_lcp(cks[i].toks, live, cks[i].toks.size()) < cks[i].toks.size()) cks.erase(cks.begin() + (long)i); else ++i;
+            const size_t sz = cks[i].toks.size();
+            if (ncx_lcp(cks[i].toks, live, sz) < sz || ncx_imgs_below(live_imgs, (int)sz) != cks[i].imgs)
+                cks.erase(cks.begin() + (long)i);
+            else
+                ++i;
         }
     };
-    bool cur_img = false;  // the running request carries images: no checkpoints (token ids do not describe its KV)
     auto add_ckpt = [&](bool pin_mode) {
-        if (!prefix_cache || cur_img || (!pin_mode && e.pos < 16) || e.pos < 1 || live.size() < (size_t)e.pos) return;
+        if (!prefix_cache || (!pin_mode && e.pos < 16) || e.pos < 1 || live.size() < (size_t)e.pos) return;
+        const std::vector<NcxImgKey> cimgs = ncx_imgs_below(live_imgs, e.pos);
         if (pin_mode) {
             for (auto& c : cks) c.pinned = false;
         }
         for (auto& c : cks) {
-            if (c.toks.size() == (size_t)e.pos && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size()) {
+            if (c.toks.size() == (size_t)e.pos && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size() && c.imgs == cimgs) {
                 c.used = ++clock;
                 if (pin_mode) c.pinned = true;
                 return;
@@ -214,6 +270,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         NcxCkpt c;
         c.toks.assign(live.begin(), live.begin() + e.pos);
+        c.imgs = cimgs;
         c.pinned = pin_mode;
         ncx_ckpt_save(e, c);
         c.used = ++clock;
@@ -303,15 +360,35 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         int reused = 0;
         const NcxCkpt* best = nullptr;
         const bool has_img = !image_paths.empty();
-        cur_img = has_img;
+        std::vector<NcxImgKey> req_imgs;
         e.img_active = false;
         if (has_img) {
-            // vision: every image -> merged-grid embeddings, concatenated in the order of the [IMG] (id 10) placeholders of the prompt
+            // vision: every image -> merged-grid embeddings, concatenated in the order of the [IMG] (id 10) placeholders of the prompt.
+            // Serve's chat template emits 1 [IMG] placeholder per image; expand each to mistral_common's grid layout via ncx_vision_image_tokens().
             if (!vis) { std::printf("ERR images_not_enabled (start with --vision PACK)\n"); std::fflush(stdout); continue; }
             std::vector<uint16_t> all;
+            std::vector<std::pair<int, int>> dims;
+            std::vector<uint64_t> hashes;
             size_t total = 0;
             bool bad = false;
             for (auto& pth : image_paths) {
+                uint64_t fhash = 0;
+                size_t fbytes = 0;
+                const bool have_fhash = ncx_hash_file(pth, fhash, fbytes);
+                NcxEncImg* hit = nullptr;
+                if (have_fhash) {
+                    for (auto& ei : enc_imgs) {
+                        if (ei.file_hash == fhash && ei.file_bytes == fbytes) { hit = &ei; break; }
+                    }
+                }
+                if (hit) {
+                    hit->used = ++clock;
+                    total += (size_t)hit->gh * (size_t)hit->gw;
+                    dims.push_back({hit->gh, hit->gw});
+                    hashes.push_back(hit->emb_hash);
+                    all.insert(all.end(), hit->emb.begin(), hit->emb.end());
+                    continue;
+                }
                 std::vector<float> chw;
                 int ih = 0, iw = 0, gh = 0, gw = 0;
                 std::string verr;
@@ -321,25 +398,73 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                     bad = true;
                     break;
                 }
+                const uint64_t ehash = ncx_fnv1a(emb.data(), emb.size() * sizeof(uint16_t));
                 total += (size_t)gh * (size_t)gw;
+                dims.push_back({gh, gw});
+                hashes.push_back(ehash);
                 all.insert(all.end(), emb.begin(), emb.end());
+                if (have_fhash) {
+                    if (enc_imgs.size() >= 8) {
+                        size_t v = 0;
+                        for (size_t i = 1; i < enc_imgs.size(); ++i) if (enc_imgs[i].used < enc_imgs[v].used) v = i;
+                        enc_imgs.erase(enc_imgs.begin() + (long)v);
+                    }
+                    enc_imgs.push_back(NcxEncImg{fhash, fbytes, gh, gw, ehash, ++clock, std::move(emb)});
+                }
             }
             if (bad) { std::fflush(stdout); continue; }
             size_t n10 = 0;
-            for (int t : ids) n10 += (t == 10);
-            if (n10 != total) { std::printf("ERR image_token_count %zu placeholders vs %zu image tokens\n", n10, total); std::fflush(stdout); continue; }
+            bool has_img_end = false;
+            for (int t : ids) { n10 += (t == 10); if (t == 13) has_img_end = true; }
+            if (n10 == image_paths.size() && (n10 != total || !has_img_end)) {
+                // Single [IMG] placeholder per image from serve/server.py -> expand into [IMG]*gw + [IMG_BREAK]/[IMG_END]
+                std::vector<int> expanded;
+                expanded.reserve(ids.size() + total + image_paths.size() * 64);
+                int expanded_pin = req_pin;
+                size_t img_i = 0;
+                std::vector<int> img_ids, emb_row;
+                for (size_t orig_i = 0; orig_i < ids.size(); ++orig_i) {
+                    if (req_pin > 0 && (int)orig_i == req_pin) expanded_pin = (int)expanded.size();
+                    if (ids[orig_i] == 10 && img_i < dims.size()) {
+                        req_imgs.push_back({(int)expanded.size(), hashes[img_i]});
+                        ncx_vision_image_tokens(dims[img_i].first, dims[img_i].second, img_ids, emb_row);
+                        expanded.insert(expanded.end(), img_ids.begin(), img_ids.end());
+                        ++img_i;
+                    } else {
+                        expanded.push_back(ids[orig_i]);
+                    }
+                }
+                req_pin = expanded_pin;
+                ids.swap(expanded);
+                if ((int)ids.size() >= e.max_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
+            } else if (n10 != total) {
+                std::printf("ERR image_token_count %zu placeholders vs %zu image tokens\n", n10, total);
+                std::fflush(stdout);
+                continue;
+            } else {
+                // Pre-expanded caller: record the token start of each image's first [IMG] token
+                size_t seen10 = 0, next_start = 0, img_i = 0;
+                for (size_t j = 0; j < ids.size() && img_i < dims.size(); ++j) {
+                    if (ids[j] != 10) continue;
+                    if (seen10 == next_start) {
+                        req_imgs.push_back({(int)j, hashes[img_i]});
+                        next_start += (size_t)dims[img_i].first * (size_t)dims[img_i].second;
+                        ++img_i;
+                    }
+                    ++seen10;
+                }
+            }
             e.img_emb.swap(all);
             e.img_count = total;
             e.img_next = 0;
             e.img_active = true;
-            cks.clear();   // the KV of an image prompt is not described by token ids alone
-            live.clear();
         }
-        if (prefix_cache && !has_img) {
+        if (prefix_cache) {
             for (auto& c : cks) {
                 const size_t pc = c.toks.size();
                 if (pc >= ids.size()) continue;
                 if (ncx_lcp(c.toks, ids, pc) < pc) continue;
+                if (ncx_imgs_below(req_imgs, (int)pc) != c.imgs) continue;
                 if (!best || pc > best->toks.size()) best = &c;
             }
         }
@@ -353,20 +478,28 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             reused = (int)best->toks.size();
             const_cast<NcxCkpt*>(best)->used = ++clock;
             live.resize((size_t)reused);  // KV beyond the resume point is about to be overwritten
+            live_imgs = ncx_imgs_below(live_imgs, reused);
             prune();
+            if (has_img) {
+                size_t skip10 = 0;
+                for (int j = 0; j < reused; ++j) if (ids[(size_t)j] == 10) ++skip10;
+                e.img_next = skip10;
+            }
             std::printf("RESUME %d\n", reused);
         } else {
             e.reset();
             e.mtp.mpos = 0;
             live.clear();
+            live_imgs.clear();
             cks.clear();
         }
         live.insert(live.end(), ids.begin() + reused, ids.end());
+        live_imgs = req_imgs;
         // ---- prefill ----
         const int n = (int)ids.size();
-        const int eff_pin = (!has_img && req_pin > 0 && req_pin < n) ? req_pin : 0;
+        const int eff_pin = (req_pin > 0 && req_pin < n) ? req_pin : 0;
         if (eff_pin > 0 && eff_pin <= reused) {
-            for (auto& c : cks) c.pinned = ((int)c.toks.size() == eff_pin);
+            for (auto& c : cks) c.pinned = ((int)c.toks.size() == eff_pin && c.imgs == ncx_imgs_below(req_imgs, eff_pin));
         }
         int o = reused;
         bool stopped = false;
@@ -408,6 +541,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const double pp_ms = (now_s() - t0) * 1000.0;
         if (stopped) {
             live.resize((size_t)o);
+            live_imgs = ncx_imgs_below(live_imgs, o);
             prune();
             std::printf("DONE 0 %d %.2f 0.00 stopped 0 0 %d 0 0\n", n, pp_ms, reused);
             std::fflush(stdout);
